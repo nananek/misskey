@@ -21,6 +21,7 @@ describe('ApDbResolverService public key cache', () => {
 			{} as never,
 			{} as never,
 			{ findOneBy } as never,
+			{ on: vi.fn(), off: vi.fn() } as never,
 			{ findUserById: vi.fn().mockResolvedValue(user) } as never,
 			{ resolvePerson: vi.fn().mockResolvedValue(user) } as never,
 			{} as never,

@@ -7,7 +7,7 @@ import * as crypto from 'node:crypto';
 import { IncomingMessage } from 'node:http';
 import { Inject, Injectable } from '@nestjs/common';
 import httpSignature from '@peertube/http-signature';
-import { Brackets, In, IsNull, LessThan, Not } from 'typeorm';
+import { Brackets, In, IsNull, LessThan, MoreThan, Not } from 'typeorm';
 import { vary } from 'vary';
 import secureJson from 'secure-json-parse';
 import { DI } from '@/di-symbols.js';
@@ -29,6 +29,8 @@ import { IActivity } from '@/core/activitypub/type.js';
 import { isQuote, isRenote } from '@/misc/is-renote.js';
 import * as Acct from '@/misc/acct.js';
 import { FanoutTimelineEndpointService } from '@/core/FanoutTimelineEndpointService.js';
+import { IdService } from '@/core/IdService.js';
+import { isNoteVisibleToVisitor } from '@/misc/is-note-visible-to-visitor.js';
 import { negotiateMediaType } from './negotiate-media-type.js';
 import type { FastifyInstance, FastifyRequest, FastifyReply, FastifyPluginOptions, FastifyBodyParser } from 'fastify';
 import type { FindOptionsWhere } from 'typeorm';
@@ -77,6 +79,7 @@ export class ActivityPubServerService {
 		private userKeypairService: UserKeypairService,
 		private queryService: QueryService,
 		private fanoutTimelineEndpointService: FanoutTimelineEndpointService,
+		private idService: IdService,
 	) {
 		//this.createServer = this.createServer.bind(this);
 	}
@@ -89,6 +92,27 @@ export class ActivityPubServerService {
 		} else {
 			reply.type(ACTIVITY_JSON);
 		}
+	}
+
+	/**
+	 * 公開取得では閲覧者を特定できないため、未認証の閲覧者として扱う。
+	 * 署名付きの取得も現状は検証していないので、同じ判定になる。
+	 */
+	@bindThis
+	private isVisibleToVisitor(note: MiNote, author: MiUser): boolean {
+		return isNoteVisibleToVisitor(note, author, this.idService.parse(note.id).date);
+	}
+
+	/**
+	 * 時間条件で非表示になる境界時刻（ミリ秒）。条件がなければ null。
+	 * この時刻以前に作成されたノートは公開取得の対象外になる。
+	 */
+	@bindThis
+	private visitorVisibleAfter(user: MiUser): number | null {
+		const cutoffs = [user.makeNotesHiddenBefore, user.makeNotesFollowersOnlyBefore]
+			.filter((v): v is number => v != null)
+			.map(v => v > 0 ? v * 1000 : Date.now() + v * 1000);
+		return cutoffs.length > 0 ? Math.max(...cutoffs) : null;
 	}
 
 	/**
@@ -412,8 +436,11 @@ export class ActivityPubServerService {
 		});
 
 		const pinnedNotes = (await Promise.all(pinings.map(pining =>
-			this.notesRepository.findOneByOrFail({ id: pining.noteId }))))
-			.filter(note => !note.localOnly && ['public', 'home'].includes(note.visibility));
+			this.notesRepository.findOne({
+				where: { id: pining.noteId },
+				relations: { user: true },
+			}))))
+			.filter((note): note is MiNote => note != null && note.user != null && this.isVisibleToVisitor(note, note.user));
 
 		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note)));
 
@@ -476,11 +503,13 @@ export class ActivityPubServerService {
 		}
 
 		// 表示対象のノートのみを数える
-		const visibleNotesCount = await this.notesRepository.count({
+		const visibleAfter = this.visitorVisibleAfter(user);
+		const visibleNotesCount = user.requireSigninToViewContents ? 0 : await this.notesRepository.count({
 			where: {
 				userId: user.id,
 				visibility: In(['public', 'home']),
 				localOnly: false,
+				...(visibleAfter != null ? { id: MoreThan(this.idService.gen(visibleAfter)) } : {}),
 			},
 		});
 
@@ -488,7 +517,7 @@ export class ActivityPubServerService {
 		const partOf = `${this.config.url}/users/${userId}/outbox`;
 
 		if (page) {
-			const notes = this.meta.enableFanoutTimeline ? await this.fanoutTimelineEndpointService.getMiNotes({
+			const fetchedNotes = user.requireSigninToViewContents ? [] : this.meta.enableFanoutTimeline ? await this.fanoutTimelineEndpointService.getMiNotes({
 				sinceId: sinceId ?? null,
 				untilId: untilId ?? null,
 				limit: limit,
@@ -502,9 +531,7 @@ export class ActivityPubServerService {
 				ignoreAuthorFromMute: true,
 				excludePureRenotes: false,
 				noteFilter: (note) => {
-					if (note.visibility !== 'home' && note.visibility !== 'public') return false;
-					if (note.localOnly) return false;
-					return true;
+					return this.isVisibleToVisitor(note, user);
 				},
 				dbFallback: async (untilId, sinceId, limit) => {
 					return await this.getUserNotesFromDb({
@@ -512,6 +539,7 @@ export class ActivityPubServerService {
 						sinceId,
 						limit,
 						userId: user.id,
+						visibleAfter,
 					});
 				},
 			}) : await this.getUserNotesFromDb({
@@ -519,7 +547,11 @@ export class ActivityPubServerService {
 				sinceId: sinceId ?? null,
 				limit,
 				userId: user.id,
+				visibleAfter,
 			});
+
+			// 境界付近の取りこぼしを防ぐため、取得後にも同じ判定で絞る
+			const notes = fetchedNotes.filter(note => this.isVisibleToVisitor(note, user));
 
 			if (sinceId) notes.reverse();
 
@@ -563,15 +595,20 @@ export class ActivityPubServerService {
 		sinceId: string | null,
 		limit: number,
 		userId: MiUser['id'],
+		visibleAfter: number | null,
 	}) {
-		return await this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), ps.sinceId, ps.untilId)
-			.andWhere('note.userId = :userId', { userId: ps.userId })
-			.andWhere(new Brackets(qb => {
-				qb
-					.where('note.visibility = \'public\'')
-					.orWhere('note.visibility = \'home\'');
-			}))
-			.andWhere('note.localOnly = FALSE')
+		const query = this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), ps.sinceId, ps.untilId)
+			.andWhere('note.userId = :userId', { userId: ps.userId });
+		query.andWhere(new Brackets(qb => {
+			qb
+				.where('note.visibility = \'public\'')
+				.orWhere('note.visibility = \'home\'');
+		}));
+		query.andWhere('note.localOnly = FALSE');
+		if (ps.visibleAfter != null) {
+			query.andWhere('note.id > :visibleAfterId', { visibleAfterId: this.idService.gen(ps.visibleAfter) });
+		}
+		return await query
 			.limit(ps.limit)
 			.getMany();
 	}
@@ -658,6 +695,8 @@ export class ActivityPubServerService {
 		fastify.addContentTypeParser(['application/activity+json', 'application/ld+json'], { parseAs: 'buffer' }, activityPubJsonParser);
 
 		fastify.addHook('onRequest', (request, reply, done) => {
+			// 応答の Content-Type は Accept で変わるため、共有キャッシュ向けに明示する
+			vary(reply.raw, 'Accept');
 			reply.header('Access-Control-Allow-Headers', 'Accept');
 			reply.header('Access-Control-Allow-Methods', 'GET, OPTIONS');
 			reply.header('Access-Control-Allow-Origin', '*');
@@ -688,7 +727,7 @@ export class ActivityPubServerService {
 				relations: { user: true },
 			});
 
-			if (note == null || note.user?.isSuspended) {
+			if (note == null || note.user == null || !this.isVisibleToVisitor(note, note.user)) {
 				reply.code(404);
 				return;
 			}
@@ -734,7 +773,7 @@ export class ActivityPubServerService {
 				relations: { user: true },
 			});
 
-			if (note == null || note.user?.isSuspended) {
+			if (note == null || note.user == null || !this.isVisibleToVisitor(note, note.user)) {
 				reply.code(404);
 				return;
 			}
@@ -873,13 +912,20 @@ export class ActivityPubServerService {
 				return;
 			}
 
-			const note = await this.notesRepository.findOneBy({
-				id: reaction.noteId,
-				visibility: In(['public', 'home']),
-				localOnly: false,
-			});
+			const [note, reactionUser] = await Promise.all([
+				this.notesRepository.findOne({
+					where: {
+						id: reaction.noteId,
+						visibility: In(['public', 'home']),
+						localOnly: false,
+					},
+					relations: { user: true },
+				}),
+				this.usersRepository.findOneBy({ id: reaction.userId }),
+			]);
 
-			if (note == null) {
+			if (note == null || note.user == null || !this.isVisibleToVisitor(note, note.user)
+				|| reactionUser == null || reactionUser.isSuspended) {
 				reply.code(404);
 				return;
 			}
@@ -896,21 +942,38 @@ export class ActivityPubServerService {
 				return;
 			}
 
-			// This may be used before the follow is completed, so we do not
-			// check if the following exists.
-
+			// フォロー成立前でも参照されるため、フォロー関係か
+			// フォローリクエストのどちらかがあればよい。
 			const [follower, followee] = await Promise.all([
 				this.usersRepository.findOneBy({
 					id: request.params.follower,
 					host: IsNull(),
+					isSuspended: false,
 				}),
 				this.usersRepository.findOneBy({
 					id: request.params.followee,
 					host: Not(IsNull()),
+					isSuspended: false,
 				}),
 			]) as [MiLocalUser | MiRemoteUser | null, MiLocalUser | MiRemoteUser | null];
 
 			if (follower == null || followee == null) {
+				reply.code(404);
+				return;
+			}
+
+			const [following, followRequest] = await Promise.all([
+				this.followingsRepository.findOneBy({
+					followerId: follower.id,
+					followeeId: followee.id,
+				}),
+				this.followRequestsRepository.findOneBy({
+					followerId: follower.id,
+					followeeId: followee.id,
+				}),
+			]);
+
+			if (following == null && followRequest == null) {
 				reply.code(404);
 				return;
 			}
@@ -943,10 +1006,12 @@ export class ActivityPubServerService {
 				this.usersRepository.findOneBy({
 					id: followRequest.followerId,
 					host: IsNull(),
+					isSuspended: false,
 				}),
 				this.usersRepository.findOneBy({
 					id: followRequest.followeeId,
 					host: Not(IsNull()),
+					isSuspended: false,
 				}),
 			]) as [MiLocalUser | MiRemoteUser | null, MiLocalUser | MiRemoteUser | null];
 

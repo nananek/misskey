@@ -4,6 +4,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -322,6 +323,7 @@ describe('FileServerService', () => {
 			expect(res.headers['content-length']).toBe(String(dummySize));
 			expect(res.headers['accept-ranges']).toBe('bytes');
 			expect(res.headers['content-disposition'] ?? '').toMatch(/^inline;/);
+			expect(res.headers['x-content-type-options']).toBe('nosniff');
 		});
 
 		test('GET /files/:key Range で部分配信する', async () => {
@@ -480,6 +482,39 @@ describe('FileServerService', () => {
 
 			expect(res.statusCode).toBe(200);
 			expect(res.headers['content-type']).toBe('application/octet-stream');
+			expect(res.headers['x-content-type-options']).toBe('nosniff');
+		});
+
+		test('GET /files/:key 内蔵ストレージ内のリンクは辿らない', async () => {
+			const accessKey = randomString();
+			const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'misskey-file-server-test-'));
+			const outsidePath = path.join(outsideDir, 'outside.txt');
+			fs.writeFileSync(outsidePath, 'outside-content');
+			const dest = internalStorageService.resolvePath(accessKey);
+			fs.mkdirSync(path.dirname(dest), { recursive: true });
+			fs.symlinkSync(outsidePath, dest);
+			storedPaths.push(dest);
+			await insertDriveFile({
+				accessKey,
+				storedInternal: true,
+				isLink: false,
+				name: 'outside.txt',
+				type: 'text/plain',
+				size: Buffer.byteLength('outside-content'),
+			});
+
+			try {
+				const res = await fastify.inject({
+					method: 'GET',
+					url: `/files/${accessKey}`,
+				});
+
+				expect(res.statusCode).toBe(404);
+				expect(res.payload).not.toContain('outside-content');
+				expect(res.headers['x-content-type-options']).toBe('nosniff');
+			} finally {
+				fs.rmSync(outsideDir, { recursive: true, force: true });
+			}
 		});
 
 		test('GET /files/:key 204 のときキャッシュ制御を返す', async () => {

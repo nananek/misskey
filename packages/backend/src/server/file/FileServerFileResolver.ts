@@ -104,7 +104,12 @@ export class FileServerFileResolver {
 
 		// 内蔵ストレージ内の通常ファイルだけを配信する。
 		// リンクや特殊ファイルは、指す先がストレージ外でも辿らない。
-		const stat = await fs.promises.lstat(path).catch(() => null);
+		// 欠落と通常ファイルでない場合だけ not-found にする。
+		// それ以外のエラーは投げて、キャッシュ可能な404にしない。
+		const stat = await fs.promises.lstat(path).catch((e: NodeJS.ErrnoException) => {
+			if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+			throw e;
+		});
 		if (stat == null || !stat.isFile()) return { kind: 'not-found' };
 
 		if (isThumbnail || isWebpublic) {

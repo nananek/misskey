@@ -206,6 +206,34 @@ describe('ActivityPubServerService', () => {
 		expect(body.orderedItems[0].object.content).toBe('new');
 	});
 
+	test('時間条件の境界が極端でも outbox は壊れない', async () => {
+		const now = Date.now();
+
+		// 相対指定が大きすぎて境界が起点以前になる場合は制限なし
+		const unrestricted = makeUser('alice', { makeNotesHiddenBefore: -10_000_000_000 });
+		users.push(unrestricted);
+		const note = makeNote(unrestricted, 'hello', now);
+		notes.push(note);
+		outboxNotes = [note];
+
+		const res = await getAp(`/users/${unrestricted.id}/outbox?page=true`);
+		expect(res.statusCode).toBe(200);
+		expect(res.json().totalItems).toBe(1);
+		expect(res.json().orderedItems).toHaveLength(1);
+
+		// 境界が未来なら全件非表示で、件数も0になる
+		const hidden = makeUser('bob', { makeNotesHiddenBefore: Math.floor(now / 1000) + 86400 });
+		users.push(hidden);
+		const hiddenNote = makeNote(hidden, 'hidden', now);
+		notes.push(hiddenNote);
+		outboxNotes = [hiddenNote];
+
+		const res2 = await getAp(`/users/${hidden.id}/outbox?page=true`);
+		expect(res2.statusCode).toBe(200);
+		expect(res2.json().totalItems).toBe(0);
+		expect(res2.json().orderedItems).toHaveLength(0);
+	});
+
 	test('ログイン必須の著者の outbox は空になる', async () => {
 		const user = makeUser('alice', { requireSigninToViewContents: true });
 		users.push(user);

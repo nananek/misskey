@@ -109,9 +109,12 @@ export class ActivityPubServerService {
 	 */
 	@bindThis
 	private visitorVisibleAfter(user: MiUser): number | null {
+		// 境界が過去の起点以前になる条件は、実質制限なしとして扱う。
+		// そのまま境界IDの生成に渡すと、ID方式によっては例外になる。
 		const cutoffs = [user.makeNotesHiddenBefore, user.makeNotesFollowersOnlyBefore]
 			.filter((v): v is number => v != null)
-			.map(v => v > 0 ? v * 1000 : Date.now() + v * 1000);
+			.map(v => v > 0 ? v * 1000 : Date.now() + v * 1000)
+			.filter(v => v > 0);
 		return cutoffs.length > 0 ? Math.max(...cutoffs) : null;
 	}
 
@@ -504,7 +507,10 @@ export class ActivityPubServerService {
 
 		// 表示対象のノートのみを数える
 		const visibleAfter = this.visitorVisibleAfter(user);
-		const visibleNotesCount = user.requireSigninToViewContents ? 0 : await this.notesRepository.count({
+		// 境界が未来なら全件非表示。境界IDの生成は未来時刻を現在時刻に
+		// 丸めるため、そのまま数えると件数が合わない。
+		const hideAllNotes = user.requireSigninToViewContents || (visibleAfter != null && visibleAfter >= Date.now());
+		const visibleNotesCount = hideAllNotes ? 0 : await this.notesRepository.count({
 			where: {
 				userId: user.id,
 				visibility: In(['public', 'home']),
@@ -517,7 +523,7 @@ export class ActivityPubServerService {
 		const partOf = `${this.config.url}/users/${userId}/outbox`;
 
 		if (page) {
-			const fetchedNotes = user.requireSigninToViewContents ? [] : this.meta.enableFanoutTimeline ? await this.fanoutTimelineEndpointService.getMiNotes({
+			const fetchedNotes = hideAllNotes ? [] : this.meta.enableFanoutTimeline ? await this.fanoutTimelineEndpointService.getMiNotes({
 				sinceId: sinceId ?? null,
 				untilId: untilId ?? null,
 				limit: limit,

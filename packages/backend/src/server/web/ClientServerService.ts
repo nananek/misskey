@@ -11,7 +11,7 @@ import sharp from 'sharp';
 import { In, IsNull } from 'typeorm';
 import fastifyStatic from '@fastify/static';
 import { vary } from 'vary';
-import accepts from 'accepts';
+import { negotiateMediaType } from '../negotiate-media-type.js';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import * as Acct from '@/misc/acct.js';
@@ -81,7 +81,7 @@ import type { FastifyError, FastifyInstance, FastifyPluginOptions, FastifyReply,
 function acceptsHtml(request: FastifyRequest): boolean {
 	const accept = request.headers.accept;
 	if (accept == null || accept.trim() === '') return true;
-	return /\btext\/html\b/i.test(accept) && accepts(request.raw).type(['html']) === 'html';
+	return /\btext\/html\b/i.test(accept) && negotiateMediaType(request.raw, ['text/html']) === 'text/html';
 }
 
 @Injectable()

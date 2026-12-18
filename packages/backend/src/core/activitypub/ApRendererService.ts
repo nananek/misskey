@@ -30,6 +30,7 @@ import { CustomEmojiService } from '@/core/CustomEmojiService.js';
 import { IdService } from '@/core/IdService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { escapeHtml } from '@/misc/escape-html.js';
+import { isNoteVisibleToVisitor } from '@/misc/is-note-visible-to-visitor.js';
 import { JsonLdService } from './JsonLdService.js';
 import { ApMfmService } from './ApMfmService.js';
 import { CONTEXT } from './misc/contexts.js';
@@ -375,17 +376,16 @@ export class ApRendererService {
 			inReplyToNote = await this.notesRepository.findOneBy({ id: note.replyId });
 
 			if (inReplyToNote != null) {
-				const inReplyToUserExist = await this.usersRepository.exists({ where: { id: inReplyToNote.userId } });
+				const inReplyToUser = await this.usersRepository.findOneBy({ id: inReplyToNote.userId });
 
-				if (inReplyToUserExist) {
+				if (inReplyToUser != null) {
 					if (inReplyToNote.uri) {
 						inReplyTo = inReplyToNote.uri;
+					} else if (dive && isNoteVisibleToVisitor(inReplyToNote, inReplyToUser, this.idService.parse(inReplyToNote.id).date)) {
+						// 公開取得で見せられない親ノートは本文を埋め込まず、URLだけにする
+						inReplyTo = await this.renderNote(inReplyToNote, false);
 					} else {
-						if (dive) {
-							inReplyTo = await this.renderNote(inReplyToNote, false);
-						} else {
-							inReplyTo = `${this.config.url}/notes/${inReplyToNote.id}`;
-						}
+						inReplyTo = `${this.config.url}/notes/${inReplyToNote.id}`;
 					}
 				}
 			}

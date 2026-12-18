@@ -134,6 +134,7 @@ describe('Undo / Reject が元の Follow アクティビティの ID を参照�
 		mockReset(queue);
 		mockReset(cache);
 		mockReset(blocking);
+		followings.delete.mockResolvedValue({ affected: 1 } as never);
 
 		const module = await Test.createTestingModule({
 			providers: [

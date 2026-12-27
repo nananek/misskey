@@ -100,7 +100,7 @@ export class ActivityPubServerService {
 	 */
 	@bindThis
 	private isVisibleToVisitor(note: MiNote, author: MiUser): boolean {
-		return isNoteVisibleToVisitor(note, author, this.idService.parse(note.id).date);
+		return isNoteVisibleToVisitor(note, author, this.idService.parse(note.id).date, this.meta.ugcVisibilityForVisitor);
 	}
 
 	/**
@@ -241,6 +241,7 @@ export class ActivityPubServerService {
 			id: userId,
 			host: IsNull(),
 			isSuspended: false,
+			isDeleted: false,
 		});
 
 		if (user == null) {
@@ -339,6 +340,7 @@ export class ActivityPubServerService {
 			id: userId,
 			host: IsNull(),
 			isSuspended: false,
+			isDeleted: false,
 		});
 
 		if (user == null) {
@@ -426,6 +428,7 @@ export class ActivityPubServerService {
 			id: userId,
 			host: IsNull(),
 			isSuspended: false,
+			isDeleted: false,
 		});
 
 		if (user == null) {
@@ -445,7 +448,7 @@ export class ActivityPubServerService {
 			}))))
 			.filter((note): note is MiNote => note != null && note.user != null && this.isVisibleToVisitor(note, note.user));
 
-		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note)));
+		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note, false)));
 
 		const rendered = this.apRendererService.renderOrderedCollection(
 			`${this.config.url}/users/${userId}/collections/featured`,
@@ -498,6 +501,7 @@ export class ActivityPubServerService {
 			id: userId,
 			host: IsNull(),
 			isSuspended: false,
+			isDeleted: false,
 		});
 
 		if (user == null) {
@@ -509,7 +513,9 @@ export class ActivityPubServerService {
 		const visibleAfter = this.visitorVisibleAfter(user);
 		// 境界が未来なら全件非表示。境界IDの生成は未来時刻を現在時刻に
 		// 丸めるため、そのまま数えると件数が合わない。
-		const hideAllNotes = user.requireSigninToViewContents || (visibleAfter != null && visibleAfter >= Date.now());
+		const hideAllNotes = this.meta.ugcVisibilityForVisitor === 'none'
+			|| user.requireSigninToViewContents
+			|| (visibleAfter != null && visibleAfter >= Date.now());
 		const visibleNotesCount = hideAllNotes ? 0 : await this.notesRepository.count({
 			where: {
 				userId: user.id,
@@ -823,6 +829,7 @@ export class ActivityPubServerService {
 				id: userId,
 				host: IsNull(),
 				isSuspended: false,
+				isDeleted: false,
 			});
 
 			if (user == null) {
@@ -855,6 +862,7 @@ export class ActivityPubServerService {
 			const user = await this.usersRepository.findOneBy({
 				id: userId,
 				isSuspended: false,
+				isDeleted: false,
 			});
 
 			return await this.userInfo(request, reply, user);
@@ -876,6 +884,7 @@ export class ActivityPubServerService {
 				usernameLower: acct.username.toLowerCase(),
 				host: acct.host ?? IsNull(),
 				isSuspended: false,
+				isDeleted: false,
 			});
 
 			return await this.userInfo(request, reply, user);
@@ -927,11 +936,11 @@ export class ActivityPubServerService {
 					},
 					relations: { user: true },
 				}),
-				this.usersRepository.findOneBy({ id: reaction.userId }),
+				this.usersRepository.findOneBy({ id: reaction.userId, isDeleted: false }),
 			]);
 
 			if (note == null || note.user == null || !this.isVisibleToVisitor(note, note.user)
-				|| reactionUser == null || reactionUser.isSuspended) {
+				|| reactionUser == null || reactionUser.isSuspended || reactionUser.isDeleted) {
 				reply.code(404);
 				return;
 			}
@@ -955,11 +964,13 @@ export class ActivityPubServerService {
 					id: request.params.follower,
 					host: IsNull(),
 					isSuspended: false,
+					isDeleted: false,
 				}),
 				this.usersRepository.findOneBy({
 					id: request.params.followee,
 					host: Not(IsNull()),
 					isSuspended: false,
+					isDeleted: false,
 				}),
 			]) as [MiLocalUser | MiRemoteUser | null, MiLocalUser | MiRemoteUser | null];
 
@@ -1013,11 +1024,13 @@ export class ActivityPubServerService {
 					id: followRequest.followerId,
 					host: IsNull(),
 					isSuspended: false,
+					isDeleted: false,
 				}),
 				this.usersRepository.findOneBy({
 					id: followRequest.followeeId,
 					host: Not(IsNull()),
 					isSuspended: false,
+					isDeleted: false,
 				}),
 			]) as [MiLocalUser | MiRemoteUser | null, MiLocalUser | MiRemoteUser | null];
 

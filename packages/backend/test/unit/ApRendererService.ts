@@ -19,6 +19,7 @@ function makeUser(overrides: Record<string, any> = {}) {
 		id: genAidx(Date.now()),
 		host: null,
 		isSuspended: false,
+		isDeleted: false,
 		requireSigninToViewContents: false,
 		makeNotesHiddenBefore: null,
 		makeNotesFollowersOnlyBefore: null,
@@ -48,10 +49,10 @@ function makeNote(user: any, text: string, overrides: Record<string, any> = {}) 
 	};
 }
 
-function createRenderer(parent: any, parentAuthor: any) {
+function createRenderer(parent: any, parentAuthor: any, meta: Record<string, any> = {}) {
 	return new ApRendererService(
 		config as any,
-		{} as any,
+		{ ugcVisibilityForVisitor: 'all', ...meta } as any,
 		{ findOneBy: async () => parentAuthor } as any,
 		{} as any,
 		{ findOneBy: async () => parent } as any,
@@ -112,5 +113,29 @@ describe('ApRendererService renderNote inReplyTo', () => {
 		const rendered = await createRenderer(parent, parentAuthor).renderNote(child as any);
 
 		expect(rendered.inReplyTo).toBe(`${config.url}/notes/${parent.id}`);
+	});
+
+	test('削除された著者の親ノートは URL だけにする', async () => {
+		const parentAuthor = makeUser({ isDeleted: true });
+		const parent = makeNote(parentAuthor, 'parent');
+		const childAuthor = makeUser();
+		const child = makeNote(childAuthor, 'child', { replyId: parent.id });
+
+		const rendered = await createRenderer(parent, parentAuthor).renderNote(child as any);
+
+		expect(rendered.inReplyTo).toBe(`${config.url}/notes/${parent.id}`);
+	});
+
+	test('visitor 公開ポリシーで非表示になる親ノートは URL だけにする', async () => {
+		const parentAuthor = makeUser();
+		const parent = makeNote(parentAuthor, 'parent', { userHost: 'remote.example' });
+		const childAuthor = makeUser();
+		const child = makeNote(childAuthor, 'child', { replyId: parent.id });
+
+		const hidden = await createRenderer(parent, parentAuthor, { ugcVisibilityForVisitor: 'none' }).renderNote(child as any);
+		expect(hidden.inReplyTo).toBe(`${config.url}/notes/${parent.id}`);
+
+		const localHidden = await createRenderer(parent, parentAuthor, { ugcVisibilityForVisitor: 'local' }).renderNote(child as any);
+		expect(localHidden.inReplyTo).toBe(`${config.url}/notes/${parent.id}`);
 	});
 });

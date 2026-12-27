@@ -381,7 +381,7 @@ export class ApRendererService {
 				if (inReplyToUser != null) {
 					if (inReplyToNote.uri) {
 						inReplyTo = inReplyToNote.uri;
-					} else if (dive && isNoteVisibleToVisitor(inReplyToNote, inReplyToUser, this.idService.parse(inReplyToNote.id).date)) {
+					} else if (dive && isNoteVisibleToVisitor(inReplyToNote, inReplyToUser, this.idService.parse(inReplyToNote.id).date, this.meta.ugcVisibilityForVisitor)) {
 						// 公開取得で見せられない親ノートは本文を埋め込まず、URLだけにする
 						inReplyTo = await this.renderNote(inReplyToNote, false);
 					} else {

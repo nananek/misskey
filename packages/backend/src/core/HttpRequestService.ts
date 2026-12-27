@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import * as dns from 'node:dns';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -33,15 +34,140 @@ export function discardResponseBody(res: Response): void {
 	if (res.body instanceof stream.Readable) res.body.destroy();
 }
 
+function normalizeHostname(hostname: string): string {
+	let host = hostname.trim();
+	if (host.startsWith('[') && host.endsWith(']')) {
+		host = host.slice(1, -1);
+	} else {
+		const colon = host.indexOf(':');
+		if (colon !== -1 && host.indexOf(':', colon + 1) === -1 && /^\d+$/.test(host.slice(colon + 1))) {
+			host = host.slice(0, colon);
+		}
+	}
+	return host;
+}
+
+function getRequestHostname(options: http.AgentOptions | http.ClientRequestArgs): string | null {
+	const hostname = (options as { hostname?: unknown; host?: unknown }).hostname ?? options.host;
+	if (typeof hostname !== 'string' || hostname.length === 0) return null;
+	return normalizeHostname(hostname);
+}
+
+class DestinationGuard {
+	constructor(private config: Config) {
+	}
+
+	public isBlockedIp(ip: string): boolean {
+		if (!ipaddr.isValid(ip)) return true;
+		const parsedIp = ipaddr.process(ip);
+
+		for (const net of this.config.allowedPrivateNetworks ?? []) {
+			const cidr = ipaddr.parseCIDR(net);
+			if (cidr[0].kind() === parsedIp.kind() && parsedIp.match(cidr)) {
+				return false;
+			}
+		}
+
+		return parsedIp.range() !== 'unicast';
+	}
+
+	public async assertAllowedHost(rawHost: string): Promise<void> {
+		const host = normalizeHostname(rawHost);
+		if (host.length === 0) {
+			throw new Error('Blocked address: empty host');
+		}
+
+		if (net.isIP(host) !== 0) {
+			if (this.isBlockedIp(host)) {
+				throw new Error(`Blocked address: ${host}`);
+			}
+			return;
+		}
+
+		const addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
+		if (addresses.length === 0) {
+			throw new Error(`Blocked address: ${host}`);
+		}
+		for (const { address } of addresses) {
+			if (this.isBlockedIp(address)) {
+				throw new Error(`Blocked address: ${address}`);
+			}
+		}
+	}
+
+	public async assertAllowedRequest(options: http.AgentOptions | http.ClientRequestArgs): Promise<void> {
+		const hostname = getRequestHostname(options);
+		if (hostname == null) {
+			throw new Error('Blocked address: unknown host');
+		}
+		await this.assertAllowedHost(hostname);
+	}
+}
+
+function createGuardedLookup(baseLookup: net.LookupFunction, guard: DestinationGuard): net.LookupFunction {
+	const guarded = (hostname: string, options: any, callback?: any) => {
+		let opts = options;
+		let cb = callback;
+		if (typeof options === 'function') {
+			cb = options;
+			opts = {};
+		}
+
+		baseLookup(hostname, opts, (err: NodeJS.ErrnoException | null, address: any, family?: number) => {
+			if (err) {
+				cb(err);
+				return;
+			}
+
+			if (Array.isArray(address)) {
+				const blocked = address.find((entry: any) => typeof entry?.address === 'string' && guard.isBlockedIp(entry.address));
+				if (blocked != null) {
+					cb(new Error(`Blocked address: ${blocked.address}`));
+					return;
+				}
+				cb(null, address);
+				return;
+			}
+
+			if (typeof address === 'string' && guard.isBlockedIp(address)) {
+				cb(new Error(`Blocked address: ${address}`));
+				return;
+			}
+
+			cb(null, address, family);
+		});
+	};
+	return guarded as net.LookupFunction;
+}
+
+const baseAddRequest = (http.Agent.prototype as unknown as {
+	addRequest(this: http.Agent, req: http.ClientRequest, options: http.AgentOptions): void;
+}).addRequest;
+
+function rejectRequest(req: http.ClientRequest, err: Error): void {
+	if (req.destroyed) return;
+	req.destroy();
+	req.emit('error', err);
+}
+
 class HttpRequestServiceAgent extends http.Agent {
 	constructor(
-		private config: Config,
+		private destinationGuard: DestinationGuard,
 		options?: http.AgentOptions,
 	) {
 		super(options);
 	}
 
 	@bindThis
+	public addRequest(req: http.ClientRequest, options: http.AgentOptions): void {
+		this.destinationGuard.assertAllowedRequest(options).then(() => {
+			if (!req.destroyed) baseAddRequest.call(this, req, options);
+		}, (err: Error) => {
+			rejectRequest(req, err);
+		});
+	}
+
+	@bindThis
 	public createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: stream.Duplex) => void): stream.Duplex {
 		const socket = super.createConnection(options, callback);
 
@@ -50,43 +176,36 @@ class HttpRequestServiceAgent extends http.Agent {
 		}
 
 		socket.on('connect', () => {
-			if (socket instanceof net.Socket && process.env.NODE_ENV === 'production') {
+			if (socket instanceof net.Socket) {
 				const address = socket.remoteAddress;
-				if (address && ipaddr.isValid(address)) {
-					if (this.isPrivateIp(address)) {
-						socket.destroy(new Error(`Blocked address: ${address}`));
-					}
+				if (address && this.destinationGuard.isBlockedIp(address)) {
+					socket.destroy(new Error(`Blocked address: ${address}`));
 				}
 			}
 		});
 
 		return socket;
 	}
-
-	@bindThis
-	private isPrivateIp(ip: string): boolean {
-		const parsedIp = ipaddr.parse(ip);
-
-		for (const net of this.config.allowedPrivateNetworks ?? []) {
-			const cidr = ipaddr.parseCIDR(net);
-			if (cidr[0].kind() === parsedIp.kind() && parsedIp.match(ipaddr.parseCIDR(net))) {
-				return false;
-			}
-		}
-
-		return parsedIp.range() !== 'unicast';
-	}
 }
 
 class HttpsRequestServiceAgent extends https.Agent {
 	constructor(
-		private config: Config,
+		private destinationGuard: DestinationGuard,
 		options?: https.AgentOptions,
 	) {
 		super(options);
 	}
 
 	@bindThis
+	public addRequest(req: http.ClientRequest, options: http.AgentOptions): void {
+		this.destinationGuard.assertAllowedRequest(options).then(() => {
+			if (!req.destroyed) baseAddRequest.call(this, req, options);
+		}, (err: Error) => {
+			rejectRequest(req, err);
+		});
+	}
+
+	@bindThis
 	public createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: stream.Duplex) => void): stream.Duplex {
 		const socket = super.createConnection(options, callback);
 
@@ -95,31 +214,51 @@ class HttpsRequestServiceAgent extends https.Agent {
 		}
 
 		socket.on('connect', () => {
-			if (socket instanceof net.Socket && process.env.NODE_ENV === 'production') {
+			if (socket instanceof net.Socket) {
 				const address = socket.remoteAddress;
-				if (address && ipaddr.isValid(address)) {
-					if (this.isPrivateIp(address)) {
-						socket.destroy(new Error(`Blocked address: ${address}`));
-					}
+				if (address && this.destinationGuard.isBlockedIp(address)) {
+					socket.destroy(new Error(`Blocked address: ${address}`));
 				}
 			}
 		});
 
 		return socket;
 	}
+}
+
+class GuardedHttpProxyAgent extends HttpProxyAgent {
+	constructor(
+		private destinationGuard: DestinationGuard,
+		options: ConstructorParameters<typeof HttpProxyAgent>[0],
+	) {
+		super(options);
+	}
 
 	@bindThis
-	private isPrivateIp(ip: string): boolean {
-		const parsedIp = ipaddr.parse(ip);
+	public addRequest(req: http.ClientRequest, options: http.AgentOptions): void {
+		this.destinationGuard.assertAllowedRequest(options).then(() => {
+			if (!req.destroyed) baseAddRequest.call(this, req, options);
+		}, (err: Error) => {
+			rejectRequest(req, err);
+		});
+	}
+}
 
-		for (const net of this.config.allowedPrivateNetworks ?? []) {
-			const cidr = ipaddr.parseCIDR(net);
-			if (cidr[0].kind() === parsedIp.kind() && parsedIp.match(ipaddr.parseCIDR(net))) {
-				return false;
-			}
-		}
+class GuardedHttpsProxyAgent extends HttpsProxyAgent {
+	constructor(
+		private destinationGuard: DestinationGuard,
+		options: ConstructorParameters<typeof HttpsProxyAgent>[0],
+	) {
+		super(options);
+	}
 
-		return parsedIp.range() !== 'unicast';
+	@bindThis
+	public addRequest(req: http.ClientRequest, options: http.AgentOptions): void {
+		this.destinationGuard.assertAllowedRequest(options).then(() => {
+			if (!req.destroyed) baseAddRequest.call(this, req, options);
+		}, (err: Error) => {
+			rejectRequest(req, err);
+		});
 	}
 }
 
@@ -165,10 +304,13 @@ export class HttpRequestService {
 			lookup: false,	// nativeのdns.lookupにfallbackしない
 		});
 
+		const destinationGuard = new DestinationGuard(config);
+		const baseLookup = cache.lookup.bind(cache) as unknown as net.LookupFunction;
+
 		const agentOption = {
 			keepAlive: true,
 			keepAliveMsecs: 30 * 1000,
-			lookup: cache.lookup as unknown as net.LookupFunction,
+			lookup: createGuardedLookup(baseLookup, destinationGuard),
 			localAddress: config.outgoingAddress,
 		};
 
@@ -176,16 +318,16 @@ export class HttpRequestService {
 
 		this.httpsNative = new https.Agent(agentOption);
 
-		this.http = new HttpRequestServiceAgent(config, agentOption);
+		this.http = new HttpRequestServiceAgent(destinationGuard, agentOption);
 
-		this.https = new HttpsRequestServiceAgent(config, agentOption);
+		this.https = new HttpsRequestServiceAgent(destinationGuard, agentOption);
 
 		const maxSockets = Math.max(256, config.deliverJobConcurrency ?? 128);
 		// hpagent's types omit the URL-like object it accepts at runtime.
 		const proxy = config.proxy ? proxyForHpagent(config.proxy) as string : undefined;
 
 		this.httpAgent = proxy
-			? new HttpProxyAgent({
+			? new GuardedHttpProxyAgent(destinationGuard, {
 				keepAlive: true,
 				keepAliveMsecs: 30 * 1000,
 				maxSockets,
@@ -197,7 +339,7 @@ export class HttpRequestService {
 			: this.http;
 
 		this.httpsAgent = proxy
-			? new HttpsProxyAgent({
+			? new GuardedHttpsProxyAgent(destinationGuard, {
 				keepAlive: true,
 				keepAliveMsecs: 30 * 1000,
 				maxSockets,

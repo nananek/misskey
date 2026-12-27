@@ -23,7 +23,7 @@ describe('HTTP response body lifecycle', () => {
 	const payload = { message: 'hello' };
 	const gzip = gzipSync(JSON.stringify(payload));
 	const largeGzip = gzipSync(Buffer.alloc(4 * 1024 * 1024, 97));
-	const config = { url: 'https://local.example', userAgent: 'Misskey test' } as Config;
+	const config = { url: 'https://local.example', userAgent: 'Misskey test', allowedPrivateNetworks: ['127.0.0.1/32'] } as Config;
 	const utilityService = new UtilityService(config, {} as MiMeta);
 	let keypair: Awaited<ReturnType<typeof genRsaKeyPair>>;
 	let service: HttpRequestService;

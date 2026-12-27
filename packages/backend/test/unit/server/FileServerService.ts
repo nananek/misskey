@@ -143,7 +143,7 @@ describe('FileServerService', () => {
 	}
 
 	beforeAll(async () => {
-		config = loadConfig();
+		config = { ...loadConfig(), allowedPrivateNetworks: ['127.0.0.1/32'] };
 		db = await initTestDb(false);
 		driveFilesRepository = db.getRepository(MiDriveFile);
 

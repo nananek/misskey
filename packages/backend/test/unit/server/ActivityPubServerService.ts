@@ -40,6 +40,7 @@ describe('ActivityPubServerService', () => {
 	let followings: any[];
 	let followRequests: any[];
 	let outboxNotes: any[];
+	let meta: any;
 
 	const noteByText = (text: string) => notes.find(n => n.text === text);
 
@@ -51,6 +52,7 @@ describe('ActivityPubServerService', () => {
 			host: null,
 			uri: null,
 			isSuspended: false,
+			isDeleted: false,
 			requireSigninToViewContents: false,
 			makeNotesHiddenBefore: null,
 			makeNotesFollowersOnlyBefore: null,
@@ -84,6 +86,7 @@ describe('ActivityPubServerService', () => {
 		followings = [];
 		followRequests = [];
 		outboxNotes = [];
+		meta = { federation: 'all', enableFanoutTimeline: false, ugcVisibilityForVisitor: 'all' };
 
 		const findOneBy = (rows: () => any[]) => async (where: Record<string, any>) =>
 			rows().find(row => matchesWhere(row, where)) ?? null;
@@ -118,7 +121,7 @@ describe('ActivityPubServerService', () => {
 
 		const service = new ActivityPubServerService(
 			config as any,
-			{ federation: 'all', enableFanoutTimeline: false } as any,
+			meta as any,
 			{ findOneBy: findOneBy(() => users) } as any,
 			{ findOneByOrFail: async () => ({ followersVisibility: 'public', followingVisibility: 'public' }) } as any,
 			notesRepository as any,
@@ -290,6 +293,58 @@ describe('ActivityPubServerService', () => {
 
 		expect((await getAp(`/likes/${reactions[0].id}`)).statusCode).toBe(404);
 		expect((await getAp(`/likes/${reactions[1].id}`)).statusCode).toBe(200);
+	});
+
+	test('ugcVisibilityForVisitor が none の場合は公開取得をすべて拒否する', async () => {
+		meta.ugcVisibilityForVisitor = 'none';
+		const user = makeUser('alice');
+		users.push(user);
+		const note = makeNote(user, 'hello', Date.now());
+		notes.push(note);
+		outboxNotes = [note];
+		pinings = [{ noteId: note.id }];
+		reactions.push({ id: genAidx(Date.now()), userId: user.id, noteId: note.id, reaction: '👍' });
+
+		expect((await getAp(`/notes/${note.id}`)).statusCode).toBe(404);
+		expect((await getAp(`/notes/${note.id}/activity`)).statusCode).toBe(404);
+		expect((await getAp(`/users/${user.id}/collections/featured`)).json().orderedItems).toHaveLength(0);
+		expect((await getAp(`/users/${user.id}/outbox?page=true`)).json().totalItems).toBe(0);
+		expect((await getAp(`/users/${user.id}/outbox?page=true`)).json().orderedItems).toHaveLength(0);
+		expect((await getAp(`/likes/${reactions[0].id}`)).statusCode).toBe(404);
+	});
+
+	test('ugcVisibilityForVisitor が local の場合はリモート著者のノートを拒否する', async () => {
+		meta.ugcVisibilityForVisitor = 'local';
+		const remote = makeUser('bob', { host: 'remote.test', uri: 'https://remote.test/users/bob' });
+		const local = makeUser('alice');
+		users.push(remote, local);
+		const remoteNote = makeNote(remote, 'remote-note', Date.now(), { uri: 'https://remote.test/notes/1' });
+		const localNote = makeNote(local, 'local-note', Date.now());
+		notes.push(remoteNote, localNote);
+
+		expect((await getAp(`/notes/${remoteNote.id}`)).statusCode).toBe(404);
+		expect((await getAp(`/notes/${localNote.id}`)).statusCode).toBe(200);
+	});
+
+	test('削除されたユーザーのノート・アクター・Like・Follow は取得できない', async () => {
+		const deleted = makeUser('deleted', { isDeleted: true });
+		const active = makeUser('alice');
+		const remote = makeUser('bob', { host: 'remote.test', uri: 'https://remote.test/users/bob' });
+		users.push(deleted, active, remote);
+		const deletedNote = makeNote(deleted, 'deleted-note', Date.now());
+		const activeNote = makeNote(active, 'active-note', Date.now());
+		notes.push(deletedNote, activeNote);
+		reactions.push({ id: genAidx(Date.now()), userId: deleted.id, noteId: activeNote.id, reaction: '👍' });
+		followings.push({ id: genAidx(Date.now()), followerId: deleted.id, followeeId: remote.id });
+
+		expect((await getAp(`/notes/${deletedNote.id}`)).statusCode).toBe(404);
+		expect((await getAp(`/notes/${deletedNote.id}/activity`)).statusCode).toBe(404);
+		expect((await getAp(`/users/${deleted.id}`)).statusCode).toBe(404);
+		expect((await getAp(`/@${deleted.username}`)).statusCode).toBe(404);
+		expect((await getAp(`/users/${deleted.id}/outbox`)).statusCode).toBe(404);
+		expect((await getAp(`/users/${deleted.id}/collections/featured`)).statusCode).toBe(404);
+		expect((await getAp(`/likes/${reactions[0].id}`)).statusCode).toBe(404);
+		expect((await getAp(`/follows/${deleted.id}/${remote.id}`)).statusCode).toBe(404);
 	});
 
 	test('存在しないフォロー関係の Follow は取得できない', async () => {

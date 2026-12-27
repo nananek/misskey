@@ -445,7 +445,7 @@ export class ActivityPubServerService {
 			}))))
 			.filter((note): note is MiNote => note != null && note.user != null && this.isVisibleToVisitor(note, note.user));
 
-		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note)));
+		const renderedNotes = await Promise.all(pinnedNotes.map(note => this.apRendererService.renderNote(note, false)));
 
 		const rendered = this.apRendererService.renderOrderedCollection(
 			`${this.config.url}/users/${userId}/collections/featured`,

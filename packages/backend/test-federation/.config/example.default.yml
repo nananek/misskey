@@ -19,5 +19,6 @@ proxyBypassHosts:
   - hcaptcha.com
   - challenges.cloudflare.com
 allowedPrivateNetworks:
-  - 127.0.0.1/32
+  - 127.0.0.0/8
+  - ::1/128
   - 172.20.0.0/16

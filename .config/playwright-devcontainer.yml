@@ -219,7 +219,8 @@ proxyBypassHosts:
 #mediaProxy: https://example.com/proxy
 
 allowedPrivateNetworks:
- - '127.0.0.1/32'
+ - '127.0.0.0/8'
+ - '::1/128'
 
 # Upload or download file size limits (bytes)
 #maxFileSize: 262144000
